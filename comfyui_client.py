@@ -3,17 +3,26 @@
 ComfyUI API Client - Generate images using ComfyUI through its REST API.
 
 Usage:
-    python comfyui_client.py --host <host> --port <port> --workflow <workflow_json_file> [options]
+    python comfyui_client.py --host <host> --port <port> [--workflow <workflow_json_file>] [options]
+
+Image generation goes through the Jib Mix Moss (MOSS-Image) template by
+default — projects/comfyui-workflows/jib-mix-moss-lockerroom.txt2img.json —
+a decoupled UNETLoader + CLIPLoader(type=moss_image) + VAELoader +
+EmptyFlux2LatentImage graph (er_sde/simple, 12 steps, cfg 2.5, 832x1248).
+Pass --workflow <file> to use a different graph.
 
 Examples:
-    # Basic usage with default host/port
-    python comfyui_client.py --workflow workflow.json
+    # Basic usage with default host/port and the MOSS template
+    python comfyui_client.py --prompt-positive "a beautiful landscape"
 
     # With custom host and port
-    python comfyui_client.py --host 192.168.1.100 --port 8188 --workflow workflow.json
+    python comfyui_client.py --host 192.168.1.100 --port 8188 --prompt-positive "a beautiful landscape"
+
+    # Use an explicit workflow file instead of the default MOSS template
+    python comfyui_client.py --workflow workflow.json --prompt-positive "a beautiful landscape"
 
     # Update CLIP Text Encoders with custom prompts
-    python comfyui_client.py --workflow workflow.json --prompt-positive "a beautiful landscape" --prompt-negative "blurry, bad quality"
+    python comfyui_client.py --prompt-positive "a beautiful landscape" --prompt-negative "blurry, bad quality"
 
     # Update specific CLIP Text Encoder nodes by ID
     python comfyui_client.py --workflow workflow.json \
@@ -40,6 +49,21 @@ import time
 import requests
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+
+# Default image-generation template.
+#
+# The client renders through Ken's Jib Mix Moss (MOSS-Image / 5B DiT, FLUX.2
+# latent) workflow by default, so a plain
+#     comfyui_client.py --prompt-positive "..."
+# goes through the decoupled  UNETLoader + CLIPLoader(type=moss_image) +
+# VAELoader + EmptyFlux2LatentImage  graph instead of the legacy SDXL
+# CheckpointLoader "simple" workflow. Pass --workflow <file> to override.
+#
+# Node ids below are the positive/negative CLIPTextEncode nodes inside that
+# template (see projects/comfyui-workflows/jib-mix-moss-lockerroom.txt2img.json).
+DEFAULT_TEMPLATE = "/opt/data/projects/comfyui-workflows/jib-mix-moss-lockerroom.txt2img.json"
+DEFAULT_POSITIVE_NODE = "4"   # CLIPTextEncode "Positive prompt"
+DEFAULT_NEGATIVE_NODE = "5"   # CLIPTextEncode "Negative prompt (kept short)"
 
 
 class ComfyUIClient:
@@ -109,7 +133,17 @@ class ComfyUIClient:
                 timeout=30
             )
             response.raise_for_status()
-            return response.json()
+            # ComfyUI's /free endpoint returns 200 with an EMPTY body on
+            # success — response.json() raises JSONDecodeError on "". Treat an
+            # empty (or non-JSON) body as an acknowledged success rather than
+            # an error so a working free-memory step doesn't fail the run.
+            text = (response.text or "").strip()
+            if not text:
+                return {"status": "ok", "note": "free-memory acknowledged (empty response body)"}
+            try:
+                return response.json()
+            except ValueError:
+                return {"status": "ok", "raw": text}
         except requests.exceptions.RequestException as e:
             print(f"Error freeing memory: {e}", file=sys.stderr)
             raise
@@ -297,6 +331,106 @@ class ComfyUIClient:
 
         return output_files if output_files else None
 
+    # --- Incremental / monitor mode (queue once, poll, retry) ----------------
+    def queue_only(self, workflow: Dict[str, Any]) -> str:
+        """Queue a workflow and return the prompt_id without waiting or downloading."""
+        return self.queue_workflow(workflow)
+
+    def _prompt_status(self, prompt_id: str) -> str:
+        """
+        Classify a prompt's state from /history and /queue.
+
+        Returns one of:
+          "completed" - finished successfully, outputs available
+          "failed"    - server recorded an execution error
+          "running"   - in /history as in-progress, or present in the live queue
+          "lost"      - in neither history nor queue, but the server is up
+                        (server restarted / history cleared) -> should be retried
+          "transient" - could not reach the server this tick -> keep waiting
+        """
+        # 1) history (completed / failed / in-progress)
+        try:
+            history = self.get_history(prompt_id)
+        except Exception:
+            history = None
+        if isinstance(history, dict):
+            entry = history.get(prompt_id)
+            if entry is not None:
+                status = entry.get("status", {}) or {}
+                status_str = str(status.get("status_str", "")).lower()
+                messages = status.get("messages", []) or []
+                has_error = any(
+                    isinstance(m, dict) and str(m.get("type", "")).lower() in (
+                        "execution_error", "execution_failed", "exec_error")
+                    for m in messages
+                )
+                if status_str == "error" or has_error:
+                    return "failed"
+                if status_str == "success" or status.get("completed") is True:
+                    return "completed"
+                return "running"
+        # 2) not in history — is it still queued (running or pending)?
+        in_queue = False
+        try:
+            qi = self.get_queue_info()
+            if isinstance(qi, dict) and "error" not in qi:
+                entries = (qi.get("queue_running", []) or []) + \
+                          (qi.get("queue_pending", []) or [])
+                for q in entries:
+                    if not isinstance(q, list) or not q:
+                        continue
+                    # ComfyUI /queue entries are [number, prompt_id, prompt,
+                    # extra_data, outputs] — the integer queue number is at
+                    # index 0, the prompt_id at index 1. (An older/other shape
+                    # put the prompt_id first, so check index 0 too.)
+                    if q[1] == prompt_id or q[0] == prompt_id:
+                        in_queue = True
+                        break
+        except Exception:
+            pass
+        if in_queue:
+            return "running"
+        # 3) in neither history nor queue — only "lost" if the server is reachable
+        if not self.check_server(timeout=5):
+            return "transient"
+        return "lost"
+
+    def prompt_status(self, prompt_id: str) -> str:
+        """Public status probe for the monitor loop."""
+        return self._prompt_status(prompt_id)
+
+    def download_by_id(self, prompt_id: str, output_dir: Path,
+                       output_format: str = "png") -> Optional[List[Path]]:
+        """Download all images for a completed prompt_id into output_dir."""
+        history = self.get_history(prompt_id)
+        entry = history.get(prompt_id) if isinstance(history, dict) else None
+        if entry is None:
+            print(f"No history found for prompt {prompt_id}", file=sys.stderr)
+            return None
+        saved: List[Path] = []
+        outputs = entry.get("outputs", {}) or {}
+        for node_output in outputs.values():
+            if not isinstance(node_output, dict) or "images" not in node_output:
+                continue
+            for image_info in node_output["images"]:
+                filename = image_info.get("filename", "")
+                subfolder = image_info.get("subfolder", "")
+                folder_type = image_info.get("type", "output")
+                if not filename:
+                    continue
+                print(f"Downloading: {filename}")
+                try:
+                    data = self.get_image(filename, subfolder, folder_type)
+                except Exception as e:
+                    print(f"Error saving image {filename}: {e}", file=sys.stderr)
+                    continue
+                out_path = output_dir / f"{filename}_{prompt_id[:8]}.{output_format}"
+                with open(out_path, "wb") as f:
+                    f.write(data)
+                saved.append(out_path)
+                print(f"Saved: {out_path}")
+        return saved if saved else None
+
 
 def load_workflow_from_file(filepath: str) -> Dict[str, Any]:
     """Load a workflow from a JSON file."""
@@ -445,33 +579,69 @@ def update_workflow_prompts(
         if isinstance(node_data, dict) and node_data.get("class_type") == "CLIPTextEncode"
     ]
 
-    # Helper to get node ID(s) to update
-    def get_node_ids(prompt: Optional[str], node_ids: Optional[List[str]], all_nodes: List[tuple]) -> List[str]:
-        if prompt is None:
-            return []
-        if node_ids:
-            return node_ids
-        # Default: return first node if only one exists, otherwise first two
-        return [all_nodes[0][0]] if len(all_nodes) == 1 else [all_nodes[0][0], all_nodes[1][0]]
+    # Default node selection (when the caller did not pin node ids):
+    #   positive -> first CLIPTextEncode node
+    #   negative -> last  CLIPTextEncode node (a standard positive/negative pair)
+    #
+    # This works for the MOSS template (pos=node 4, neg=node 5) and the simple
+    # workflow (pos=node 6, neg=node 7), and fixes the previous behaviour where
+    # "positive" clobbered BOTH CLIPTextEncode nodes and the negative was
+    # silently dropped.
+    first_id = clip_nodes[0][0] if clip_nodes else None
+    last_id = clip_nodes[-1][0] if clip_nodes else None
+    if last_id is not None and last_id == first_id:
+        last_id = None
 
     # Track which nodes will be updated with positive prompt
     pos_ids: List[str] = []
 
     # Update positive prompts
     if positive_prompt:
-        pos_ids = get_node_ids(positive_prompt, positive_node_ids, clip_nodes)
+        pos_ids = positive_node_ids if positive_node_ids else ([first_id] if first_id is not None else [])
         for node_id in pos_ids:
             if node_id in updated:
                 updated[node_id]["inputs"]["text"] = positive_prompt
 
     # Update negative prompts
     if negative_prompt:
-        neg_ids = get_node_ids(negative_prompt, negative_node_ids, clip_nodes)
+        neg_ids = negative_node_ids if negative_node_ids else ([last_id] if last_id is not None else [])
         for node_id in neg_ids:
             if node_id in updated:
                 # Skip if this node was already updated as positive
                 if node_id not in pos_ids:
                     updated[node_id]["inputs"]["text"] = negative_prompt
+
+    return updated
+
+
+def update_workflow_filename_prefix(
+    workflow: Dict[str, Any],
+    filename_prefix: str
+) -> Dict[str, Any]:
+    """
+    Set the filename_prefix input on every SaveImage node.
+
+    Args:
+        workflow: The workflow dictionary
+        filename_prefix: Prefix ComfyUI should use when naming saved images.
+
+    Returns:
+        Updated workflow dictionary
+    """
+    import copy
+    updated = copy.deepcopy(workflow)
+
+    save_nodes = [
+        node_data
+        for node_data in updated.values()
+        if isinstance(node_data, dict) and node_data.get("class_type") == "SaveImage"
+    ]
+
+    if not save_nodes:
+        print("Warning: no SaveImage node found in workflow", file=sys.stderr)
+
+    for node in save_nodes:
+        node.setdefault("inputs", {})["filename_prefix"] = filename_prefix
 
     return updated
 
@@ -585,6 +755,11 @@ def main():
         help="Node ID(s) for negative prompt (can be specified multiple times)"
     )
     parser.add_argument(
+        "--filename-prefix",
+        dest="filename_prefix",
+        help="Prefix for saved images (sets filename_prefix on every SaveImage node)"
+    )
+    parser.add_argument(
         "--free-memory",
         action="store_true",
         help="Free all memory by unloading models and clearing VRAM cache"
@@ -603,6 +778,26 @@ def main():
         "--check-queue",
         action="store_true",
         help="Check queue status and exit with code 0 if empty, 2 if jobs pending"
+    )
+    parser.add_argument(
+        "--queue-only",
+        action="store_true",
+        help="Queue the workflow and print the prompt_id to stdout, then exit "
+             "(no waiting, no download). Used by the 5-minute monitor loop."
+    )
+    parser.add_argument(
+        "--check-status",
+        metavar="PROMPT_ID",
+        help="Probe /history + /queue for PROMPT_ID and print its state "
+             "(completed/running/failed/lost/transient). Exit: 0=completed "
+             "2=running 1=failed 3=lost 4=transient. A down server reads as "
+             "'transient'; lost means server up but the job is in neither "
+             "history nor queue (restart/cleared) — safe to re-queue."
+    )
+    parser.add_argument(
+        "--download-id",
+        metavar="PROMPT_ID",
+        help="Download all images for a completed PROMPT_ID into --output-dir and exit."
     )
 
     args = parser.parse_args()
@@ -649,6 +844,25 @@ def main():
             print("Queue has pending jobs")
             sys.exit(2)
 
+    if args.check_status:
+        state = client.prompt_status(args.check_status)
+        print(state)
+        code = {"completed": 0, "running": 2, "failed": 1,
+                "lost": 3, "transient": 4}.get(state, 1)
+        sys.exit(code)
+
+    if args.download_id:
+        saved = client.download_by_id(
+            args.download_id, output_dir=output_dir,
+            output_format=args.output_format)
+        if not saved:
+            print("No images found for prompt " + args.download_id, file=sys.stderr)
+            sys.exit(1)
+        print(f"\nDownloaded {len(saved)} image(s):")
+        for p in saved:
+            print(f"  - {p}")
+        sys.exit(0)
+
     if args.quick_test:
         print("Server test passed!")
         queue_info = client.get_queue_info()
@@ -662,6 +876,12 @@ def main():
     elif args.workflow:
         print(f"Loading workflow from {args.workflow}...")
         workflow = load_workflow_from_file(args.workflow)
+    elif Path(DEFAULT_TEMPLATE).exists():
+        # Default image generation goes through the Jib Mix Moss (MOSS)
+        # template; --prompt-positive/-negative are injected into its
+        # CLIPTextEncode nodes below.
+        print(f"Using default template: {DEFAULT_TEMPLATE}")
+        workflow = load_workflow_from_file(DEFAULT_TEMPLATE)
     elif args.prompt_text:
         print("Creating simple workflow from prompt...")
         workflow = create_simple_workflow(
@@ -675,7 +895,17 @@ def main():
             checkpoint=args.checkpoint
         )
     else:
-        parser.error("Either --workflow or --prompt-text is required")
+        print(f"ERROR: no --workflow given and default template not found: {DEFAULT_TEMPLATE}", file=sys.stderr)
+        sys.exit(1)
+
+    # When a template is the base (not an explicit --workflow), pin the prompt
+    # injection to the template's known positive/negative nodes so a stray
+    # CLIPTextEncode elsewhere can't swallow the prompt.
+    if args.workflow in (None, "-"):
+        if not args.positive_node_id:
+            args.positive_node_id = [DEFAULT_POSITIVE_NODE]
+        if not args.negative_node_id:
+            args.negative_node_id = [DEFAULT_NEGATIVE_NODE]
 
     # Apply additional prompts to CLIP Text Encoders if specified
     if args.prompt_positive or args.prompt_negative:
@@ -691,6 +921,24 @@ def main():
             print(f"  Positive prompt: {args.prompt_positive}")
         if args.prompt_negative:
             print(f"  Negative prompt: {args.prompt_negative}")
+
+    # Set the SaveImage filename prefix if specified
+    if args.filename_prefix:
+        print("Updating SaveImage filename prefix...")
+        workflow = update_workflow_filename_prefix(workflow, args.filename_prefix)
+        print(f"  Filename prefix: {args.filename_prefix}")
+
+    # Queue-only mode: hand back the prompt_id and let the monitor loop do the rest.
+    if args.queue_only:
+        prompt_id = client.queue_only(workflow)
+        if not prompt_id:
+            print("Failed to queue workflow", file=sys.stderr)
+            sys.exit(1)
+        # prompt_id goes to stdout alone so callers can capture it cleanly;
+        # the human-facing line goes to stderr.
+        print(f"Queued workflow, prompt_id={prompt_id}", file=sys.stderr)
+        print(prompt_id)
+        sys.exit(0)
 
     # Generate images
     print(f"Generating images to {output_dir.absolute()}")
